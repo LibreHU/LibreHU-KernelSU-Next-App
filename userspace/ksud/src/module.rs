@@ -233,7 +233,8 @@ impl SigchldBlock {
             }
             let timeout = libc::timespec {
                 tv_sec: remaining.as_secs() as libc::time_t,
-                tv_nsec: remaining.subsec_nanos().into(),
+                // Always below 1_000_000_000: fits the 32-bit field of armv7 as well.
+                tv_nsec: remaining.subsec_nanos() as _,
             };
             // SIGCHLD stays blocked between waitpid and sigtimedwait to avoid lost wakeups.
             if unsafe {

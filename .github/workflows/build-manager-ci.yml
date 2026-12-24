@@ -1,24 +1,7 @@
 name: Build Manager CI
 
 on:
-  push:
-    branches: [ "dev" ]
-    paths:
-      - '.github/workflows/build-manager.yml'
-      - '.github/workflows/build-lkm.yml'
-      - '.github/workflows/ksud.yml'
-      - 'manager/**'
-      - 'kernel/**'
-      - 'userspace/**'
-  pull_request:
-    branches: [ "dev" ]
-    paths:
-      - '.github/workflows/build-manager.yml'
-      - '.github/workflows/build-lkm.yml'
-      - '.github/workflows/ksud.yml'
-      - 'manager/**'
-      - 'kernel/**'
-      - 'userspace/**'
+  # LibreHU: the full matrix (LKM, every ABI) belongs to the official project; librehu.yml builds this fork.
   workflow_call:
   workflow_dispatch:
 

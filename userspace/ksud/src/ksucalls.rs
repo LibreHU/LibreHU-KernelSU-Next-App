@@ -56,6 +56,11 @@ extern "C" fn sigsys_handler(
             let rax = libc::REG_RAX as usize;
             (*ucontext).uc_mcontext.gregs[rax] = i64::from(-libc::EPERM);
         }
+        #[cfg(target_arch = "arm")]
+        {
+            // r0 holds the return value; libc declares it as an unsigned long.
+            (*ucontext).uc_mcontext.arm_r0 = (-libc::EPERM) as libc::c_ulong;
+        }
         #[cfg(target_arch = "riscv64")]
         {
             let ucontext = ctx.cast::<ksu_uapi::ucontext_t>();

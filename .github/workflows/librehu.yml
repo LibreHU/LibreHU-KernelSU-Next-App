@@ -1,0 +1,156 @@
+name: LibreHU 32-bit app
+
+# Builds the 32-bit (armeabi-v7a) KernelSU Next app of LibreHU: ksud first, then the APK that carries it.
+# The kernel driver of the JCAC10003 (AC8227L) only accepts this APK when it is signed with the LibreHU
+# apps key, with an APK signature v2 and no v3 block.
+on:
+  push:
+    branches: [dev]
+    paths-ignore: ["**.md", "docs/**", "website/**", "kernel/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write # rolling release read by LibreHU Apps
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TARGET: armv7-linux-androideabi
+  # SHA-256 of the 2026 LibreHU apps certificate (CN=LibreHU Apps, O=LibreHU)
+  CERT_SHA256: a6953f51d21979450cfe38729eb0b71b7642a3a2536f5fa806eed5fd7c42afc4
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # versionCode = 30000 + commit count, versionName = git describe
+
+      - name: JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v5
+
+      - name: NDK of the app
+        run: |
+          NDK=$(sed -n 's/^ndk = "\(.*\)"/\1/p' manager/gradle/libs.versions.toml)
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses >/dev/null || true
+          [ -d "$ANDROID_HOME/ndk/$NDK" ] || "$SDKM" --install "ndk;$NDK" >/dev/null
+          echo "NDK_DIR=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
+
+      - name: Rust
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add "$RUST_TARGET"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: userspace/ksud
+
+      - name: Build ksud (32-bit)
+        run: |
+          L="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+          export ANDROID_NDK_ROOT="$NDK_DIR" ANDROID_NDK_HOME="$NDK_DIR" LIBCLANG_PATH="$L/lib"
+          export CC_armv7_linux_androideabi="$L/bin/armv7a-linux-androideabi26-clang"
+          export CXX_armv7_linux_androideabi="$L/bin/armv7a-linux-androideabi26-clang++"
+          export AR_armv7_linux_androideabi="$L/bin/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$CC_armv7_linux_androideabi"
+          export BINDGEN_EXTRA_CLANG_ARGS_armv7_linux_androideabi="--sysroot=$L/sysroot -I$L/sysroot/usr/include/arm-linux-androideabi -I$L/sysroot/usr/include"
+          cargo build --locked --release --target "$RUST_TARGET" --manifest-path userspace/ksud/Cargo.toml
+          KSUD="userspace/ksud/target/$RUST_TARGET/release/ksud"
+          "$L/bin/llvm-readelf" -hd "$KSUD" | tee ksud.txt
+          grep -q 'Class: *ELF32' ksud.txt
+          grep -q 'Machine: *ARM' ksud.txt
+          if grep -q TEXTREL ksud.txt; then echo "::error::ksud has text relocations"; exit 1; fi
+          mkdir -p manager/app/src/main/jniLibs/armeabi-v7a
+          cp "$KSUD" manager/app/src/main/jniLibs/armeabi-v7a/libksud.so
+
+      - name: Build the APK
+        working-directory: manager
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Check the content of the APK
+        run: |
+          APK=$(ls manager/app/build/outputs/apk/release/*.apk | head -n1)
+          unzip -l "$APK" | awk '$4 ~ /^lib\// {print $4}' | sort | tee libs.txt
+          grep -qx 'lib/armeabi-v7a/libksud.so' libs.txt
+          grep -qx 'lib/armeabi-v7a/libkernelsu.so' libs.txt
+          if grep -v '^lib/armeabi-v7a/' libs.txt; then echo "::error::another ABI in the APK"; exit 1; fi
+
+      - name: Sign with the LibreHU apps key (APK signature v2 only)
+        id: key
+        env:
+          KEYSTORE_B64: ${{ secrets.LIBREHU_APPS_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.LIBREHU_APPS_KEYSTORE_PASSWORD }}
+        run: |
+          APK=$(ls manager/app/build/outputs/apk/release/*.apk | head -n1)
+          SIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n1)
+          mkdir -p out
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::warning::secrets LIBREHU_APPS_KEYSTORE_B64 / LIBREHU_APPS_KEYSTORE_PASSWORD missing: the kernel would refuse this APK, not published"
+            cp "$APK" out/unsigned-test.apk
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          PASS=$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '\r\n')
+          export PASS
+          tr -d ' \r\n' <<<"$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/librehu-apps.jks"
+          "$SIGNER" sign --ks "$RUNNER_TEMP/librehu-apps.jks" --ks-key-alias librehu-apps --ks-pass env:PASS \
+            --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled false --v4-signing-enabled false \
+            --out out/LibreHU-KernelSU-Next.apk "$APK"
+          rm -f "$RUNNER_TEMP/librehu-apps.jks"
+          "$SIGNER" verify --verbose --print-certs out/LibreHU-KernelSU-Next.apk | tee certs.txt
+          grep -qi "$CERT_SHA256" certs.txt
+          grep -q 'Verified using v2 scheme (APK Signature Scheme v2): true' certs.txt
+          grep -q 'Verified using v3 scheme (APK Signature Scheme v3): false' certs.txt
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: LibreHU-KernelSU-Next-${{ github.sha }}
+          path: out/*.apk
+          if-no-files-found: error
+
+      - name: Rolling release (LibreHU Apps)
+        if: github.ref == 'refs/heads/dev' && steps.key.outputs.signed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+          APP: LibreHU-KernelSU-Next
+        run: |
+          TAG="latest-$BRANCH"
+          OUT="$APP-$BRANCH.apk"
+          mv out/LibreHU-KernelSU-Next.apk "$OUT"
+          CODE=$((30000 + $(git rev-list --count HEAD)))
+          NAME="$(git describe --tags --always --match 'v*')"
+          SHA=$(sha256sum "$OUT" | cut -d' ' -f1)
+          printf 'versionCode=%s\nversionName=%s\nbranch=%s\ncommit=%s\nsha256=%s\n\n%s\n' \
+            "$CODE" "$NAME" "$BRANCH" "$GITHUB_SHA" "$SHA" "$(git log -1 --pretty=%s)" > notes.txt
+          { printf 'apk=%s\nsize=%s\ndate=%s\n' "$OUT" "$(stat -c %s "$OUT")" "$(date -u +%Y-%m-%dT%H:%M:%SZ)"; cat notes.txt; } > release.txt
+          git tag -f "$TAG" "$GITHUB_SHA"
+          git push -f origin "refs/tags/$TAG"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$APP $NAME (32-bit)" --notes-file notes.txt --prerelease
+          else
+            gh release create "$TAG" --title "$APP $NAME (32-bit)" --notes-file notes.txt --prerelease --verify-tag
+          fi
+          gh release upload "$TAG" "$OUT" release.txt --clobber
+          BTAG="build-$BRANCH-$CODE"
+          if ! gh release view "$BTAG" >/dev/null 2>&1; then
+            git tag -f "$BTAG" "$GITHUB_SHA"
+            git push -f origin "refs/tags/$BTAG"
+            gh release create "$BTAG" "$OUT" --title "$APP $NAME ($CODE)" --notes-file notes.txt --prerelease --verify-tag
+          fi
+          gh release list --limit 300 --json tagName --jq ".[].tagName | select(startswith(\"build-$BRANCH-\"))" \
+            | awk -F- '{ print $NF, $0 }' | sort -n | head -n -15 | cut -d' ' -f2 \
+            | while read -r old; do gh release delete "$old" --cleanup-tag -y; done

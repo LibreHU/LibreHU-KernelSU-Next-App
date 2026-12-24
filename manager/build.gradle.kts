@@ -11,6 +11,9 @@ plugins {
     alias(libs.plugins.lsplugin.cmaker)
 }
 
+// LibreHU: this fork only builds the 32-bit app; the official releases cover arm64-v8a and x86_64.
+val librehuAbis = arrayOf("armeabi-v7a")
+
 cmaker {
     default {
         arguments.addAll(
@@ -18,7 +21,7 @@ cmaker {
                 "-DANDROID_STL=none",
             )
         )
-        abiFilters("arm64-v8a", "x86_64", "riscv64")
+        abiFilters(*librehuAbis)
     }
     buildTypes {
         if (it.name == "release") {
@@ -43,7 +46,7 @@ fun getGitCommitCount(): Int {
 }
 
 fun getGitDescribe(): String {
-    val process = Runtime.getRuntime().exec(arrayOf("git", "describe", "--tags", "--always"))
+    val process = Runtime.getRuntime().exec(arrayOf("git", "describe", "--tags", "--always", "--match", "v*"))
     return process.inputStream.bufferedReader().use { it.readText().trim() }
 }
 
@@ -71,7 +74,7 @@ subprojects {
                     versionName = managerVersionName
                 }
                 ndk {
-                    abiFilters += listOf("arm64-v8a", "x86_64", "riscv64")
+                    abiFilters += librehuAbis
                 }
             }
 

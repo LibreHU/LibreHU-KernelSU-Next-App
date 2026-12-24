@@ -25,6 +25,12 @@ apksign {
 android {
     namespace = "com.rifsxd.ksunext"
 
+    defaultConfig {
+        // LibreHU: own package, so that the official app is never replaced by this one (or the reverse).
+        // The kernel driver only accepts this package name, signed with the LibreHU apps key.
+        applicationId = "org.librehu.ksunext"
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
